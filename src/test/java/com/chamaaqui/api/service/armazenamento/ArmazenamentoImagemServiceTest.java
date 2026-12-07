@@ -3,9 +3,12 @@ package com.chamaaqui.api.service.armazenamento;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
@@ -15,45 +18,36 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.mock.web.MockMultipartFile;
 
-import com.chamaaqui.api.config.armazenamento.R2Properties;
 import com.chamaaqui.api.config.exception.ArmazenamentoIndisponivelException;
 import com.chamaaqui.api.config.exception.ValidacaoException;
-
-import software.amazon.awssdk.core.exception.SdkClientException;
-import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import com.chamaaqui.api.service.armazenamento.adapter.ArmazenamentoAdapter;
 
 class ArmazenamentoImagemServiceTest {
 
-    private static final String URL_PUBLICA = "https://imagens.chamaaqui.com.br";
     private static final byte[] JPEG = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0, 0};
     private static final byte[] PNG = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0};
+    private static final String URL_IMAGEM = "https://imagens.chamaaqui.com.br/usuarios/foto.jpg";
 
-    private final R2Properties configurado =
-            new R2Properties("conta", "chave", "segredo", "chamaaqui", URL_PUBLICA + "/");
-
-    private S3Client s3Client;
+    private ArmazenamentoAdapter armazenamentoAdapter;
     private ArmazenamentoImagemService armazenamentoImagemService;
 
     @BeforeEach
     void setUp() {
-        s3Client = mock(S3Client.class);
-        armazenamentoImagemService = new ArmazenamentoImagemService(s3Client, configurado);
+        armazenamentoAdapter = mock(ArmazenamentoAdapter.class);
+        when(armazenamentoAdapter.configurado()).thenReturn(true);
+        when(armazenamentoAdapter.enviar(anyString(), any(byte[].class), anyString()))
+                .thenAnswer(invocacao -> "https://imagens.chamaaqui.com.br/" + invocacao.getArgument(0));
+        armazenamentoImagemService = new ArmazenamentoImagemService(armazenamentoAdapter);
     }
 
     @Test
-    void deveEnviarImagemComTipoDetectadoPeloConteudoERetornarUrlPublica() {
+    void deveEnviarImagemComTipoDetectadoPeloConteudoERetornarUrlDoAdapter() {
         String url = armazenamentoImagemService.enviar(arquivo("foto.png", JPEG), ArmazenamentoImagemService.PASTA_USUARIOS);
 
-        ArgumentCaptor<PutObjectRequest> captor = ArgumentCaptor.forClass(PutObjectRequest.class);
-        verify(s3Client).putObject(captor.capture(), any(RequestBody.class));
-        PutObjectRequest requisicao = captor.getValue();
-        assertThat(requisicao.bucket()).isEqualTo("chamaaqui");
-        assertThat(requisicao.contentType()).isEqualTo("image/jpeg");
-        assertThat(requisicao.key()).startsWith("usuarios/").endsWith(".jpg");
-        assertThat(url).isEqualTo(URL_PUBLICA + "/" + requisicao.key());
+        ArgumentCaptor<String> caminho = ArgumentCaptor.forClass(String.class);
+        verify(armazenamentoAdapter).enviar(caminho.capture(), eq(JPEG), eq("image/jpeg"));
+        assertThat(caminho.getValue()).startsWith("usuarios/").endsWith(".jpg");
+        assertThat(url).isEqualTo("https://imagens.chamaaqui.com.br/" + caminho.getValue());
     }
 
     @Test
@@ -62,6 +56,8 @@ class ArmazenamentoImagemServiceTest {
 
         assertThat(armazenamentoImagemService.enviar(arquivo("a.png", PNG), "prestadores")).endsWith(".png");
         assertThat(armazenamentoImagemService.enviar(arquivo("b.webp", webp), "prestadores")).endsWith(".webp");
+        verify(armazenamentoAdapter).enviar(anyString(), eq(PNG), eq("image/png"));
+        verify(armazenamentoAdapter).enviar(anyString(), eq(webp), eq("image/webp"));
     }
 
     @Test
@@ -74,48 +70,61 @@ class ArmazenamentoImagemServiceTest {
         assertThatThrownBy(() -> armazenamentoImagemService.enviar(arquivo("imagem.jpg", svg), "usuarios"))
                 .isInstanceOf(ValidacaoException.class)
                 .hasMessageContaining("JPEG, PNG ou WebP");
-        verifyNoInteractions(s3Client);
+        verify(armazenamentoAdapter, never()).enviar(anyString(), any(byte[].class), anyString());
     }
 
     @Test
     void deveFalharComMensagemClaraQuandoNaoConfigurado() {
-        ArmazenamentoImagemService semConfiguracao =
-                new ArmazenamentoImagemService(s3Client, new R2Properties("", "", "", "", ""));
-
-        assertThatThrownBy(() -> semConfiguracao.enviar(arquivo("foto.jpg", JPEG), "usuarios"))
-                .isInstanceOf(ArmazenamentoIndisponivelException.class)
-                .hasMessage("O armazenamento de imagens não está configurado.");
-        verifyNoInteractions(s3Client);
-    }
-
-    @Test
-    void deveConverterFalhaDoR2EmArmazenamentoIndisponivel() {
-        when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class)))
-                .thenThrow(SdkClientException.create("sem conexão"));
+        when(armazenamentoAdapter.configurado()).thenReturn(false);
 
         assertThatThrownBy(() -> armazenamentoImagemService.enviar(arquivo("foto.jpg", JPEG), "usuarios"))
-                .isInstanceOf(ArmazenamentoIndisponivelException.class);
+                .isInstanceOf(ArmazenamentoIndisponivelException.class)
+                .hasMessage("O armazenamento de imagens não está configurado.");
+        verify(armazenamentoAdapter, never()).enviar(anyString(), any(byte[].class), anyString());
     }
 
     @Test
-    void deveRemoverSomenteImagensDoProprioBucket() {
-        armazenamentoImagemService.remover(URL_PUBLICA + "/usuarios/foto.jpg");
-        armazenamentoImagemService.remover("https://outro-site.com/usuarios/foto.jpg");
+    void deveTrocarMensagemTecnicaDoAdapterPorMensagemAoUsuario() {
+        when(armazenamentoAdapter.enviar(anyString(), any(byte[].class), anyString()))
+                .thenThrow(new ArmazenamentoIndisponivelException("Falha ao enviar o arquivo ao R2."));
+
+        assertThatThrownBy(() -> armazenamentoImagemService.enviar(arquivo("foto.jpg", JPEG), "usuarios"))
+                .isInstanceOf(ArmazenamentoIndisponivelException.class)
+                .hasMessage("Não foi possível salvar a imagem. Tente novamente mais tarde.");
+    }
+
+    @Test
+    void deveRemoverSomenteImagensDoProprioArmazenamento() {
+        String urlExterna = "https://outro-site.com/usuarios/foto.jpg";
+        when(armazenamentoAdapter.armazenadoAqui(URL_IMAGEM)).thenReturn(true);
+        when(armazenamentoAdapter.armazenadoAqui(urlExterna)).thenReturn(false);
+
+        armazenamentoImagemService.remover(URL_IMAGEM);
+        armazenamentoImagemService.remover(urlExterna);
         armazenamentoImagemService.remover(null);
 
-        ArgumentCaptor<DeleteObjectRequest> captor = ArgumentCaptor.forClass(DeleteObjectRequest.class);
-        verify(s3Client).deleteObject(captor.capture());
-        assertThat(captor.getValue().bucket()).isEqualTo("chamaaqui");
-        assertThat(captor.getValue().key()).isEqualTo("usuarios/foto.jpg");
+        verify(armazenamentoAdapter).remover(URL_IMAGEM);
+        verify(armazenamentoAdapter, never()).remover(urlExterna);
     }
 
     @Test
-    void naoDeveFalharQuandoRemocaoNoR2Falhar() {
-        when(s3Client.deleteObject(any(DeleteObjectRequest.class))).thenThrow(SdkClientException.create("sem conexão"));
+    void naoDeveRemoverQuandoNaoConfigurado() {
+        when(armazenamentoAdapter.configurado()).thenReturn(false);
 
-        armazenamentoImagemService.remover(URL_PUBLICA + "/usuarios/foto.jpg");
+        armazenamentoImagemService.remover(URL_IMAGEM);
 
-        verify(s3Client).deleteObject(any(DeleteObjectRequest.class));
+        verify(armazenamentoAdapter, never()).remover(anyString());
+    }
+
+    @Test
+    void naoDeveFalharQuandoRemocaoNoAdapterFalhar() {
+        when(armazenamentoAdapter.armazenadoAqui(URL_IMAGEM)).thenReturn(true);
+        doThrow(new ArmazenamentoIndisponivelException("falha"))
+                .when(armazenamentoAdapter).remover(URL_IMAGEM);
+
+        armazenamentoImagemService.remover(URL_IMAGEM);
+
+        verify(armazenamentoAdapter).remover(URL_IMAGEM);
     }
 
     private MockMultipartFile arquivo(String nome, byte[] conteudo) {

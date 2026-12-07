@@ -5,23 +5,19 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.UUID;
 
-import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
-import com.chamaaqui.api.config.armazenamento.R2Properties;
 import com.chamaaqui.api.config.exception.ArmazenamentoIndisponivelException;
 import com.chamaaqui.api.config.exception.ValidacaoException;
+import com.chamaaqui.api.service.armazenamento.adapter.ArmazenamentoAdapter;
 
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import software.amazon.awssdk.core.exception.SdkException;
-import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class ArmazenamentoImagemService {
 
     public static final String PASTA_USUARIOS = "usuarios";
@@ -32,49 +28,36 @@ public class ArmazenamentoImagemService {
     private static final byte[] ASSINATURA_RIFF = "RIFF".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] ASSINATURA_WEBP = "WEBP".getBytes(StandardCharsets.US_ASCII);
 
-    private final S3Client s3Client;
-    private final R2Properties r2Properties;
-
-    public ArmazenamentoImagemService(@Lazy S3Client s3Client, R2Properties r2Properties) {
-        this.s3Client = s3Client;
-        this.r2Properties = r2Properties;
-    }
+    private final ArmazenamentoAdapter armazenamentoAdapter;
 
     public String enviar(MultipartFile arquivo, String pasta) {
         byte[] conteudo = lerConteudo(arquivo);
         TipoImagem tipo = identificarTipo(conteudo);
         validarConfiguracao();
 
-        String chave = pasta + "/" + UUID.randomUUID() + "." + tipo.extensao;
-        PutObjectRequest requisicao = PutObjectRequest.builder()
-                .bucket(r2Properties.bucket())
-                .key(chave)
-                .contentType(tipo.contentType)
-                .build();
+        String caminho = pasta + "/" + UUID.randomUUID() + "." + tipo.extensao;
         try {
-            s3Client.putObject(requisicao, RequestBody.fromBytes(conteudo));
-        } catch (SdkException ex) {
-            log.error("Falha ao enviar a imagem {} ao armazenamento.", chave, ex);
+            return armazenamentoAdapter.enviar(caminho, conteudo, tipo.contentType);
+        } catch (ArmazenamentoIndisponivelException ex) {
+            log.error("Falha ao enviar a imagem {} ao armazenamento.", caminho, ex);
             throw new ArmazenamentoIndisponivelException("Não foi possível salvar a imagem. Tente novamente mais tarde.");
         }
-        return r2Properties.urlBase() + "/" + chave;
     }
 
     public void remover(String url) {
-        if (url == null || !r2Properties.configurado() || !url.startsWith(r2Properties.urlBase() + "/")) {
+        if (url == null || !armazenamentoAdapter.configurado() || !armazenamentoAdapter.armazenadoAqui(url)) {
             return;
         }
 
-        String chave = url.substring(r2Properties.urlBase().length() + 1);
         try {
-            s3Client.deleteObject(DeleteObjectRequest.builder().bucket(r2Properties.bucket()).key(chave).build());
-        } catch (SdkException ex) {
-            log.warn("Não foi possível remover a imagem {} do armazenamento.", chave, ex);
+            armazenamentoAdapter.remover(url);
+        } catch (ArmazenamentoIndisponivelException ex) {
+            log.warn("Não foi possível remover a imagem {} do armazenamento.", url, ex);
         }
     }
 
     private void validarConfiguracao() {
-        if (!r2Properties.configurado()) {
+        if (!armazenamentoAdapter.configurado()) {
             throw new ArmazenamentoIndisponivelException("O armazenamento de imagens não está configurado.");
         }
     }
